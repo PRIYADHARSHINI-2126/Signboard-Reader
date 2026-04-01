@@ -1,53 +1,94 @@
+import ssl
+import urllib.request
+ssl._create_default_https_context = ssl._create_unverified_context
 import cv2
-import pytesseract
-import pyttsx3
+import easyocr
 import time
-from googletrans import Translator
+import threading
+import win32com.client
+import copy
 
-# Set tesseract path
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+print("Program started")
 
-engine = pyttsx3.init()
-translator = Translator()
+speaker = win32com.client.Dispatch("SAPI.SpVoice")
+speaker.Rate = 0
+def speak(text):
+    try:
+        speaker.Speak(text, 1)
+    except Exception as e:
+        print(f"Voice Error: {e}")
 
-cam = cv2.VideoCapture(0)
+print("Loading OCR reader...")
+reader = easyocr.Reader(['en'])
 
-print("Camera Started… Press Q to quit.")
+latest_frame = None
+latest_results = []
+frame_lock = threading.Lock()
+def ocr_worker():
+    global latest_frame, latest_results
+    while True:
+        frame_to_process = None
+        with frame_lock:
+            if latest_frame is not None:
+                frame_to_process = latest_frame.copy()
+                latest_frame = None 
+
+        if frame_to_process is not None:
+            small_frame = cv2.resize(frame_to_process, (480, 360))
+            results = reader.readtext(small_frame)
+            with frame_lock:
+                latest_results = results
+        else:
+            time.sleep(0.02)
+
+threading.Thread(target=ocr_worker, daemon=True).start()
+cap = cv2.VideoCapture(0)
+
+speak("Signboard reader started. Point the camera towards any text.")
+print("Camera started. Press Q to quit.")
 
 last_text = ""
+last_time = time.time()
 
 while True:
-    ret, frame = cam.read()
+    ret, frame = cap.read()
     if not ret:
-        print("Camera Error")
+        print("Camera not found or disconnected.")
         break
 
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    frame = cv2.resize(frame, (640, 480))
 
-    # Read Tamil + English signboards
-    text = pytesseract.image_to_string(gray, lang="tam+eng").strip()
+    with frame_lock:
+        if latest_frame is None: 
+            latest_frame = frame.copy()
+        current_results = latest_results
+        
+    detected_text = ""
 
-    if text != "" and text != last_text:
-        print("Detected:", text)
+    for (bbox, text, prob) in current_results:
+        if prob > 0.4:
+            detected_text += text + " "
+            scale_x = 640 / 480
+            scale_y = 480 / 360
+            top_left = (int(bbox[0][0] * scale_x), int(bbox[0][1] * scale_y))
+            bottom_right = (int(bbox[2][0] * scale_x), int(bbox[2][1] * scale_y))
+            
+            cv2.rectangle(frame, top_left, bottom_right, (0, 255, 0), 2)
+            cv2.putText(frame, text, top_left, cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
-        # Translate to English
-        try:
-            translated = translator.translate(text, dest='en').text
-            print("Translated:", translated)
-        except:
-            translated = text  # fallback
+    current_time = time.time()
 
-        # Speak the text
-        engine.say(translated)
-        engine.runAndWait()
+    if detected_text.strip() != "" and detected_text.strip() != last_text.strip() and (current_time - last_time) > 3:
+        print("Detected:", detected_text)
+        speak(detected_text)
+        last_text = detected_text
+        last_time = current_time
 
-        last_text = text
-        time.sleep(1)
+    cv2.imshow("Signboard Reader For Visually Impaired", frame)
 
-    cv2.imshow("Signboard Reader", frame)
-
-    if cv2.waitKey(1) & 0xFF == ord('q'):
+    if cv2.waitKey(1) & 0xFF in [ord('q'), ord('Q')]:
         break
 
-cam.release()
+cap.release()
 cv2.destroyAllWindows()
+speak("Signboard reader stopped.")
